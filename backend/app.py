@@ -5,11 +5,13 @@ FastAPI backend for video semantic retrieval and person detection.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import sys
 from typing import List, Optional
 
+import cv2
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -27,8 +29,9 @@ from src.indexing.frame_sampler import FrameSampler  # noqa: E402
 RAW_VIDEOS_DIR = os.path.join(REPO_ROOT, "data", "raw_videos")
 CLIPS_DIR = os.path.join(REPO_ROOT, "data", "clips_extracted")
 INDEX_DIR = os.path.join(REPO_ROOT, "data", "index")
+DETECTION_FRAMES_DIR = os.path.join(REPO_ROOT, "data", "detection_frames")
 
-for directory in (RAW_VIDEOS_DIR, CLIPS_DIR, INDEX_DIR):
+for directory in (RAW_VIDEOS_DIR, CLIPS_DIR, INDEX_DIR, DETECTION_FRAMES_DIR):
     os.makedirs(directory, exist_ok=True)
 
 
@@ -74,7 +77,7 @@ class ExtractClipResponse(BaseModel):
     clip_url: str
 
 
-app = FastAPI(title="Video Semantic Search API", version="1.1")
+app = FastAPI(title="Video Semantic Search API", version="1.2")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -128,7 +131,6 @@ def startup_event():
 def resolve_video_path(value: str) -> str:
     path = value if os.path.isabs(value) else os.path.join(RAW_VIDEOS_DIR, value)
     path = os.path.abspath(path)
-    # Relative paths must remain inside the raw videos directory.
     if not os.path.isabs(value) and os.path.commonpath([RAW_VIDEOS_DIR, path]) != RAW_VIDEOS_DIR:
         raise HTTPException(status_code=400, detail="Invalid video path")
     if not os.path.isfile(path):
@@ -181,44 +183,89 @@ def index_video(req: IndexRequest):
 
 @app.post("/detect_people")
 def detect_people(req: PersonDetectionRequest):
-    """Detect people in sampled frames and return timestamped bounding boxes."""
+    """Detect people in sampled frames and save annotated preview images."""
     video_path = resolve_video_path(req.video_path)
     detector = state.get_person_model()
     detections = []
+    annotated_frames = []
     sampled_count = 0
+    video_key = hashlib.sha1(video_path.encode("utf-8")).hexdigest()[:10]
     sampler = FrameSampler(interval_sec=req.interval_sec)
+
     for sampled_frame in sampler.sample(video_path):
         sampled_count += 1
         if sampled_count > req.max_frames:
             break
+
         result = detector.predict(
             source=sampled_frame.image,
             conf=req.confidence,
             classes=[0],
             verbose=False,
         )[0]
-        if result.boxes is None:
-            continue
-        for box in result.boxes:
-            x1, y1, x2, y2 = box.xyxy[0].cpu().tolist()
-            detections.append({
-                "video_path": video_path,
+
+        annotated_image = sampled_frame.image.copy()
+        frame_detections = []
+
+        if result.boxes is not None:
+            for box in result.boxes:
+                x1, y1, x2, y2 = box.xyxy[0].cpu().tolist()
+                x1 = max(0, int(x1))
+                y1 = max(0, int(y1))
+                x2 = min(sampled_frame.image.shape[1], int(x2))
+                y2 = min(sampled_frame.image.shape[0], int(y2))
+                confidence_score = float(box.conf[0].cpu().item())
+
+                frame_detections.append({
+                    "video_path": video_path,
+                    "timestamp_sec": sampled_frame.timestamp_sec,
+                    "frame_index": sampled_frame.frame_index,
+                    "confidence": confidence_score,
+                    "bbox_xyxy": [x1, y1, x2, y2],
+                })
+
+                cv2.rectangle(annotated_image, (x1, y1), (x2, y2), (0, 255, 0), 2)
+                cv2.putText(
+                    annotated_image,
+                    f"person {confidence_score:.2f}",
+                    (x1, max(20, y1 - 8)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6,
+                    (0, 255, 0),
+                    2,
+                )
+
+        detections.extend(frame_detections)
+
+        if frame_detections:
+            image_name = f"{video_key}_frame_{sampled_frame.frame_index}.jpg"
+            image_path = os.path.join(DETECTION_FRAMES_DIR, image_name)
+            if not cv2.imwrite(image_path, annotated_image):
+                raise HTTPException(status_code=500, detail="Could not save an annotated frame")
+            annotated_frames.append({
                 "timestamp_sec": sampled_frame.timestamp_sec,
                 "frame_index": sampled_frame.frame_index,
-                "confidence": float(box.conf[0].cpu().item()),
-                "bbox_xyxy": [
-                    max(0, int(x1)), max(0, int(y1)),
-                    min(sampled_frame.image.shape[1], int(x2)),
-                    min(sampled_frame.image.shape[0], int(y2)),
-                ],
+                "people_detected": len(frame_detections),
+                "image_url": f"/detection_frames/{image_name}",
             })
+
     return {
         "video_path": video_path,
         "sampled_frames_processed": min(sampled_count, req.max_frames),
         "person_detections": len(detections),
         "detections": detections,
-        "note": "YOLO detects people only; this endpoint does not identify individuals or read jersey numbers.",
+        "annotated_frames": annotated_frames,
+        "note": "YOLO detects people only; it does not identify individuals or read jersey numbers.",
     }
+
+
+@app.get("/detection_frames/{filename}")
+def get_detection_frame(filename: str):
+    safe_name = os.path.basename(filename)
+    path = os.path.join(DETECTION_FRAMES_DIR, safe_name)
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="Detection frame not found")
+    return FileResponse(path, media_type="image/jpeg")
 
 
 @app.post("/search", response_model=SearchResponse)
