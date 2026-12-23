@@ -1,95 +1,105 @@
 # Video Semantic Search
 
-Search video content using natural-language text queries. The backend samples frames from uploaded videos, embeds the frames and text queries with OpenCLIP, and retrieves visually similar moments using FAISS.
+Natural-language search over uploaded videos, with timestamped frame matches and clip extraction. The current retrieval pipeline uses OpenCLIP embeddings and FAISS. An additional evidence-backed triple-store foundation is included for structured relationships and explicit cross-video entity lookup.
 
-## How it works
+## Current pipeline
 
 1. **Upload** – Videos are saved under `data/raw_videos/`.
 2. **Frame sampling** – OpenCV samples frames at a configurable interval (1 second by default).
 3. **Image embedding** – OpenCLIP (`ViT-B-32-quickgelu`, pretrained with `openai` weights) converts each sampled frame into an L2-normalized embedding.
-4. **Indexing** – The frame embeddings are stored in a FAISS `IndexFlatIP` index. Since the vectors are normalized, inner-product ranking is equivalent to cosine-similarity ranking. Video paths, frame indices, and timestamps are stored in a separate metadata file.
+4. **Indexing** – Frame embeddings are stored in a FAISS `IndexFlatIP` index. Since vectors are normalized, inner-product ranking is equivalent to cosine-similarity ranking. Video paths, frame indices, and timestamps are stored separately as metadata.
 5. **Text search** – A natural-language query is encoded by the same CLIP model. FAISS retrieves the most similar indexed frames.
-6. **Clip grouping** – Matching frames from the same video are grouped when their timestamps are within a configurable time gap. The API returns start/end timestamps and similarity scores.
-7. **Clip extraction** – The `/extract_clip` endpoint can extract an MP4 using a returned video path and time range.
+6. **Clip grouping** – Nearby matching frames from the same video are grouped into timestamped ranges.
+7. **Clip extraction** – The API can extract an MP4 using a source video and a returned time range.
 
-## Example
-
-A query such as `"a player wearing jersey number 17"` is treated as a text description. CLIP ranks frames according to visual-text similarity and returns the strongest matches. It does **not** perform OCR, guarantee jersey-number recognition, identify a person across videos, or generate subject-predicate-object triples. Similarity scores are retrieval scores, not confidence that an identity or event has been verified.
-
-## API workflow
-
-Start the API, upload a video, index it, and search it.
+## Example workflow
 
 ```bash
-# 1. Upload a video
+# Upload a video
 curl -X POST "http://localhost:8000/upload_video" \
   -F "file=@/path/to/video.mp4"
 
-# 2. Index the uploaded video (sample one frame per second)
+# Index the uploaded video
 curl -X POST "http://localhost:8000/index" \
   -H "Content-Type: application/json" \
   -d '{"video_path":"video.mp4","interval_sec":1.0}'
 
-# 3. Search all indexed videos
+# Search indexed videos
 curl -X POST "http://localhost:8000/search" \
   -H "Content-Type: application/json" \
   -d '{"query":"a player wearing jersey number 17","top_k":20}'
-
-# 4. Extract a clip using a result's video_path, start_sec, and end_sec
-curl -X POST "http://localhost:8000/extract_clip" \
-  -H "Content-Type: application/json" \
-  -d '{"video_path":"video.mp4","start_sec":10.0,"end_sec":15.0}'
 ```
 
-The search response contains the matching video path, start and end timestamps, similarity score, number of grouped frame hits, and the timestamps of those hits. Clip extraction is a separate request.
+A jersey-number query is currently a visual-text similarity search. CLIP may retrieve relevant-looking frames, but this alone does not read the number, verify a player's identity, or establish that the same person appears across videos.
+
+## Structured evidence foundation
+
+The `src/knowledge/triple_store.py` module introduces an append-only JSONL store for evidence-backed subject–predicate–object triples. Each record includes:
+
+- A canonical `subject_id` and human-readable subject label
+- A predicate and object label (plus optional `object_id`)
+- Source video path, timestamp and frame index
+- Optional confidence and evidence description
+
+The same canonical entity ID can be used in records from different videos. `TripleStore.find_entity()` retrieves all records mentioning that exact ID, and `entity_summary()` reports the videos in which it appears. This provides a foundation for cross-video entity lookup while preserving frame-level provenance.
+
+**Important scope boundary:** this module stores and retrieves triples supplied to it; it does not yet detect people, read jersey numbers, assign canonical identities, or automatically generate triples from video. Those extraction and entity-resolution components are the next development stage. The triple store is currently a Python module, not yet exposed through FastAPI endpoints.
 
 ## API endpoints
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
 | GET | `/health` | Check API status and whether an index is loaded |
-| POST | `/upload_video` | Save an uploaded video under `data/raw_videos/` |
-| POST | `/index` | Sample and add a video's frames to the FAISS index |
+| POST | `/upload_video` | Save an uploaded video |
+| POST | `/index` | Sample and add video frames to the FAISS index |
 | POST | `/search` | Retrieve and group frames matching a text query |
 | POST | `/extract_clip` | Extract an MP4 from a video path and time range |
 | GET | `/clips/{filename}` | Serve an extracted MP4 |
 
-Interactive API documentation is available at [http://localhost:8000/docs](http://localhost:8000/docs) while the server is running.
+Interactive API documentation is available at `http://localhost:8000/docs`.
+
+## Tests
+
+Run the triple-store unit tests from the repository root:
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+The tests cover exact entity-ID lookup across multiple video sources and confidence validation. They do not evaluate visual detection or automatic triple extraction.
 
 ## Tech stack
 
-Python · OpenCV · OpenCLIP · CLIP · FAISS · FastAPI · PyTorch · MoviePy
+Python · OpenCV · OpenCLIP · FAISS · FastAPI · PyTorch · MoviePy
 
 ## Setup
 
-Run these commands from the repository root.
-
 ```powershell
-# Create and activate a virtual environment
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-
-# Install dependencies
 pip install -r requirements.txt
-
-# Start the API
 uvicorn backend.app:app --reload --port 8000
 ```
 
-The CLIP model and pretrained weights are loaded when the first indexing or search operation needs them, so that first request can take longer.
+The CLIP model and pretrained weights are loaded when indexing or searching for the first time, so that request may take longer.
 
-## Generated data
+## Generated data and privacy
 
 Runtime data is kept under `data/`:
 
 - `raw_videos/` – uploaded source videos
-- `index/` – FAISS index, configuration, and frame metadata
-- `flagged_frames/` – images saved by the standalone `scripts/save_flagged_frames.py` utility
+- `index/` – FAISS index, configuration and frame metadata
+- `flagged_frames/` – frames saved by the standalone utility
 - `clips_extracted/` – extracted MP4 clips
+- `knowledge/` – structured triple records
 
-These generated files are ignored by Git; only `.gitkeep` files are tracked. Do not commit private or large source videos, generated indexes, or extracted media.
+Generated media, indexes and knowledge records are ignored by Git. Do not commit private videos or derived data containing sensitive information.
 
-## Current scope and limitations
+## Roadmap
 
-The repository currently contains a CLIP-based frame retrieval pipeline and a FastAPI backend. It does not currently contain a frontend, object/person detector, OCR or jersey-number reader, identity tracking across videos, knowledge graph, triple-generation module, or LLM-based reasoning. A text query mentioning a jersey number is matched by visual-text similarity; it is not a verified identity lookup.
-
+1. Add a person/object and text-reading pipeline to produce candidate observations from sampled frames.
+2. Convert observations into timestamped triples with evidence references.
+3. Add entity resolution so the same entity can be linked across videos, with conservative matching and review for uncertain matches.
+4. Expose structured triple ingestion and entity lookup through FastAPI.
+5. Add hybrid retrieval that combines CLIP similarity with structured entity/relationship search.
+6. Evaluate frame retrieval, text reading, triple quality and cross-video identity linking on a manually annotated test set.
