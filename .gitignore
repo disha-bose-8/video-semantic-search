@@ -1,4 +1,4 @@
-# Ignore all contents inside data subfolders
+# Runtime data: keep folder placeholders, ignore generated files
 data/flagged_frames/*
 !data/flagged_frames/.gitkeep
 
@@ -10,3 +10,19 @@ data/raw_videos/*
 
 data/index/*
 !data/index/.gitkeep
+
+# Python generated files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local environment and editor files
+.env
+.env.*
+!.env.example
+.vscode/
