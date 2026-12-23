@@ -1,42 +1,81 @@
 # Video Semantic Search
 
-Natural-language search over video content - find moments in a video using 
-plain English queries, without any manual tagging or keyword metadata.
+Search video content using natural-language queries. The project samples video frames, represents them with CLIP embeddings, and retrieves visually relevant moments without requiring manual tags.
 
 ## How it works
 
-1. **Frame extraction** - video is sampled into frames at [ rate/strategy ]
-2. **Embedding** - each frame is encoded using CLIP (ViT-B-32-quickgelu), 
-   mapping it into a shared image-text vector space
-3. **Indexing** - frame embeddings are stored in a FAISS [ index type ] 
-   index for fast similarity search
-4. **Query** - a text query is encoded by CLIP's text encoder into the 
-   same vector space, then FAISS returns the nearest matching frames
-5. **Serving** - results are exposed via a FastAPI backend
+1. **Frame sampling** – OpenCV samples frames at a fixed time interval. The default interval is 1 second and can be changed when indexing a video.
+2. **Embedding** – CLIP (ViT-B-32-quickgelu with OpenAI pretrained weights) converts each sampled frame into an L2-normalized image embedding. Text queries are encoded into the same embedding space.
+3. **Indexing** – Frame embeddings are stored in a FAISS `IndexFlatIP` index. Because the vectors are L2-normalized, inner-product search is equivalent to cosine-similarity search. Frame timestamps and video paths are stored separately as metadata.
+4. **Retrieval** – A text query is embedded and compared with the indexed frames. The highest-scoring frame matches are grouped into timestamped clip ranges when they are close together in the same video.
+5. **Serving** – A FastAPI backend exposes endpoints for uploading videos, indexing them, searching, and extracting matching clips.
 
 ## Why CLIP?
 
-CLIP is trained so that an image and a text description of similar content 
-land close together in the same embedding space - so no labeled video data 
-or manual tags are needed for search to work.
+CLIP maps images and text into a shared embedding space. This allows a text description to retrieve visually related video frames without requiring a separate set of manually written tags.
 
-## Example
+## Example workflow
 
-Query: `"[ example query ]"` → correctly retrieves `[ what it found ]`, 
-despite [ why this was a nontrivial match — no exact keyword overlap etc. ]
+Start the API, upload a video, index it, and search it with a natural-language query.
+
+```bash
+# Upload a video
+curl -X POST "http://localhost:8000/upload_video" \
+  -F "file=@/path/to/video.mp4"
+
+# Index the uploaded video (sample one frame per second)
+curl -X POST "http://localhost:8000/index" \
+  -H "Content-Type: application/json" \
+  -d '{"video_path":"video.mp4","interval_sec":1.0}'
+
+# Search the indexed video
+curl -X POST "http://localhost:8000/search" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"a person walking","top_k":20}'
+```
+
+The search endpoint returns matching video paths, start and end timestamps, similarity scores, and the number of frame hits grouped into each result. The example query above illustrates the request format; retrieval quality depends on the indexed video.
+
+## API endpoints
+
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| GET | `/health` | Check API status and whether an index is loaded |
+| POST | `/upload_video` | Upload a video |
+| POST | `/index` | Sample and index a video |
+| POST | `/search` | Search indexed frames with a text query |
+| POST | `/extract_clip` | Extract a clip using a video path and start/end timestamps |
+| GET | `/clips/{filename}` | Retrieve an extracted clip |
+
+Interactive API documentation is available at `http://localhost:8000/docs` while the server is running.
 
 ## Tech stack
 
-CLIP (ViT-B-32-quickgelu) · FAISS · FastAPI · Python
-
-## Status
-
-Backend and search pipeline complete and verified end-to-end. 
-Frontend: [ in progress / not yet started ]
+Python · OpenCV · CLIP (OpenCLIP) · FAISS · FastAPI · PyTorch · MoviePy
 
 ## Setup
 
-\`\`\`bash
+Run these commands from the repository root.
+
+```bash
+# Create and activate a virtual environment
+python -m venv .venv
+
+# macOS / Linux
+source .venv/bin/activate
+
+# Windows PowerShell
+.venv\Scripts\Activate.ps1
+
+# Install dependencies
 pip install -r requirements.txt
-[ run instructions ]
-\`\`\`
+
+# Start the API
+uvicorn backend.app:app --reload --port 8000
+```
+
+The CLIP model is loaded when it is first needed. The first indexing or search operation may therefore take longer while the model and pretrained weights are loaded.
+
+## Project status
+
+The repository contains the video indexing and search pipeline and a FastAPI backend. A frontend is not currently included.
