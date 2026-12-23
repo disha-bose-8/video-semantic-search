@@ -1,15 +1,14 @@
-# Runtime data: keep folder placeholders, ignore generated files
+# Generated runtime data (retain directory placeholders)
 data/flagged_frames/*
 !data/flagged_frames/.gitkeep
-
 data/clips_extracted/*
 !data/clips_extracted/.gitkeep
-
 data/raw_videos/*
 !data/raw_videos/.gitkeep
-
 data/index/*
 !data/index/.gitkeep
+data/knowledge/*
+!data/knowledge/.gitkeep
 
 # Python generated files
 __pycache__/
