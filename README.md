@@ -1,76 +1,84 @@
 # Video Semantic Search
 
-Natural-language search over uploaded videos, with timestamped frame matches and clip extraction. The current retrieval pipeline uses OpenCLIP embeddings and FAISS. An additional evidence-backed triple-store foundation is included for structured relationships and explicit cross-video entity lookup.
+Natural-language search over uploaded videos, timestamped frame matches and clip extraction, with an initial person-detection endpoint and an evidence-backed triple-store foundation.
 
-## Current pipeline
+## Current capabilities
 
-1. **Upload** – Videos are saved under `data/raw_videos/`.
-2. **Frame sampling** – OpenCV samples frames at a configurable interval (1 second by default).
-3. **Image embedding** – OpenCLIP (`ViT-B-32-quickgelu`, pretrained with `openai` weights) converts each sampled frame into an L2-normalized embedding.
-4. **Indexing** – Frame embeddings are stored in a FAISS `IndexFlatIP` index. Since vectors are normalized, inner-product ranking is equivalent to cosine-similarity ranking. Video paths, frame indices, and timestamps are stored separately as metadata.
-5. **Text search** – A natural-language query is encoded by the same CLIP model. FAISS retrieves the most similar indexed frames.
-6. **Clip grouping** – Nearby matching frames from the same video are grouped into timestamped ranges.
-7. **Clip extraction** – The API can extract an MP4 using a source video and a returned time range.
+### 1. Semantic video retrieval
 
-## Example workflow
+1. Upload videos into `data/raw_videos/`.
+2. OpenCV samples frames at a configurable interval (1 second by default).
+3. OpenCLIP (`ViT-B-32-quickgelu`, pretrained with `openai` weights) embeds frames and text queries.
+4. FAISS `IndexFlatIP` retrieves visually similar frames. With L2-normalized vectors, inner-product ranking is equivalent to cosine-similarity ranking.
+5. Nearby matches from the same video are grouped into timestamped ranges, and clips can be extracted.
 
-```bash
-# Upload a video
-curl -X POST "http://localhost:8000/upload_video" \
-  -F "file=@/path/to/video.mp4"
+### 2. Person detection (new)
 
-# Index the uploaded video
-curl -X POST "http://localhost:8000/index" \
-  -H "Content-Type: application/json" \
-  -d '{"video_path":"video.mp4","interval_sec":1.0}'
+The `POST /detect_people` endpoint runs Ultralytics YOLOv8 Nano on sampled frames and returns person bounding boxes with confidence scores, frame indices and timestamps. The pretrained `yolov8n.pt` weights are downloaded automatically by Ultralytics the first time the endpoint is used, if not already cached.
 
-# Search indexed videos
-curl -X POST "http://localhost:8000/search" \
-  -H "Content-Type: application/json" \
-  -d '{"query":"a player wearing jersey number 17","top_k":20}'
+Example request:
+
+```json
+{
+  "video_path": "match.mp4",
+  "interval_sec": 1.0,
+  "confidence": 0.35,
+  "max_frames": 500
+}
 ```
 
-A jersey-number query is currently a visual-text similarity search. CLIP may retrieve relevant-looking frames, but this alone does not read the number, verify a player's identity, or establish that the same person appears across videos.
+This detects the COCO `person` class. It does **not** identify a specific person, read jersey numbers, track identities across videos, or generate triples. Bounding boxes are candidate person regions that can feed a later jersey/OCR and entity-linking stage. Processing is capped at 500 sampled frames by default to avoid unexpectedly long requests.
 
-## Structured evidence foundation
+### 3. Evidence-backed triple storage foundation
 
-The `src/knowledge/triple_store.py` module introduces an append-only JSONL store for evidence-backed subject–predicate–object triples. Each record includes:
+`src/knowledge/triple_store.py` stores subject–predicate–object records in JSONL with canonical entity IDs and frame-level provenance (video path, timestamp and frame index). Exact canonical IDs can be used to retrieve records associated with an entity across videos.
 
-- A canonical `subject_id` and human-readable subject label
-- A predicate and object label (plus optional `object_id`)
-- Source video path, timestamp and frame index
-- Optional confidence and evidence description
+This store does not generate triples from video or decide whether two detections depict the same person. Those capabilities remain future work.
 
-The same canonical entity ID can be used in records from different videos. `TripleStore.find_entity()` retrieves all records mentioning that exact ID, and `entity_summary()` reports the videos in which it appears. This provides a foundation for cross-video entity lookup while preserving frame-level provenance.
+## API workflow
 
-**Important scope boundary:** this module stores and retrieves triples supplied to it; it does not yet detect people, read jersey numbers, assign canonical identities, or automatically generate triples from video. Those extraction and entity-resolution components are the next development stage. The triple store is currently a Python module, not yet exposed through FastAPI endpoints.
+Upload and index a video:
+
+```bash
+curl -X POST "http://localhost:8000/upload_video" -F "file=@/path/to/video.mp4"
+curl -X POST "http://localhost:8000/index" \
+  -H "Content-Type: application/json" \
+  -d '{"video_path":"match.mp4","interval_sec":1.0}'
+```
+
+Detect people in sampled frames:
+
+```bash
+curl -X POST "http://localhost:8000/detect_people" \
+  -H "Content-Type: application/json" \
+  -d '{"video_path":"match.mp4","interval_sec":1.0,"confidence":0.35,"max_frames":500}'
+```
+
+Search semantically and extract a clip:
+
+```bash
+curl -X POST "http://localhost:8000/search" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"a player taking a penalty","top_k":20}'
+
+curl -X POST "http://localhost:8000/extract_clip" \
+  -H "Content-Type: application/json" \
+  -d '{"video_path":"match.mp4","start_sec":10.0,"end_sec":15.0}'
+```
 
 ## API endpoints
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
-| GET | `/health` | Check API status and whether an index is loaded |
+| GET | `/health` | API and model/index status |
 | POST | `/upload_video` | Save an uploaded video |
-| POST | `/index` | Sample and add video frames to the FAISS index |
-| POST | `/search` | Retrieve and group frames matching a text query |
-| POST | `/extract_clip` | Extract an MP4 from a video path and time range |
+| POST | `/index` | Sample and index video frames |
+| POST | `/detect_people` | Return timestamped YOLO person detections |
+| POST | `/search` | Retrieve semantically similar frame ranges |
+| POST | `/extract_clip` | Extract a video segment |
 | GET | `/clips/{filename}` | Serve an extracted MP4 |
 
-Interactive API documentation is available at `http://localhost:8000/docs`.
-
-## Tests
-
-Run the triple-store unit tests from the repository root:
-
-```powershell
-python -m unittest discover -s tests -v
-```
-
-The tests cover exact entity-ID lookup across multiple video sources and confidence validation. They do not evaluate visual detection or automatic triple extraction.
-
-## Tech stack
-
-Python · OpenCV · OpenCLIP · FAISS · FastAPI · PyTorch · MoviePy
+Interactive API documentation: `http://localhost:8000/docs`.
 
 ## Setup
 
@@ -81,25 +89,35 @@ pip install -r requirements.txt
 uvicorn backend.app:app --reload --port 8000
 ```
 
-The CLIP model and pretrained weights are loaded when indexing or searching for the first time, so that request may take longer.
+The first semantic-search request loads OpenCLIP. The first person-detection request loads YOLO and may download `yolov8n.pt`; both can take longer than subsequent requests.
 
-## Generated data and privacy
+## Tests
 
-Runtime data is kept under `data/`:
+```powershell
+python -m unittest discover -s tests -v
+```
 
-- `raw_videos/` – uploaded source videos
-- `index/` – FAISS index, configuration and frame metadata
-- `flagged_frames/` – frames saved by the standalone utility
-- `clips_extracted/` – extracted MP4 clips
-- `knowledge/` – structured triple records
+The unit tests cover triple-store lookup/validation and the serialization of person-detection evidence. They do not measure detector accuracy or test jersey OCR/identity matching.
 
-Generated media, indexes and knowledge records are ignored by Git. Do not commit private videos or derived data containing sensitive information.
+## Project structure
+
+- `backend/app.py` – FastAPI endpoints
+- `src/indexing/` – frame sampling and CLIP indexing
+- `src/query/` – semantic retrieval and clip grouping
+- `src/vision/person_detector.py` – reusable YOLO person-detection component
+- `src/knowledge/triple_store.py` – evidence-backed triple storage and entity lookup
+- `src/utils/video_io.py` – clip extraction
+- `tests/` – unit tests
 
 ## Roadmap
 
-1. Add a person/object and text-reading pipeline to produce candidate observations from sampled frames.
-2. Convert observations into timestamped triples with evidence references.
-3. Add entity resolution so the same entity can be linked across videos, with conservative matching and review for uncertain matches.
-4. Expose structured triple ingestion and entity lookup through FastAPI.
-5. Add hybrid retrieval that combines CLIP similarity with structured entity/relationship search.
-6. Evaluate frame retrieval, text reading, triple quality and cross-video identity linking on a manually annotated test set.
+1. Add jersey-number OCR on detected person/upper-body crops, with confidence and image evidence.
+2. Add person tracking within each video so detections across nearby frames can be grouped into tracklets.
+3. Build conservative cross-video entity linking; do not assume matching jersey numbers alone prove identity.
+4. Generate timestamped triples from verified observations.
+5. Combine CLIP retrieval with structured entity/relationship queries.
+6. Evaluate detection, OCR, retrieval and entity-linking performance on manually annotated videos.
+
+## Generated data and privacy
+
+Runtime data is stored under `data/` (raw videos, FAISS index, flagged frames, extracted clips and knowledge records). Generated content is ignored by Git. Do not commit private videos or derived data containing sensitive information.
